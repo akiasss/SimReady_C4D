@@ -37,20 +37,74 @@ def walk(o):
         yield from walk(o.GetDown())
         o=o.GetNext()
 
-def load(path):
+def load(path,with_materials=False):
     d=documents.BaseDocument()
     flags=c4d.SCENEFILTER_OBJECTS|c4d.SCENEFILTER_MERGESCENE
+    if with_materials:flags|=c4d.SCENEFILTER_MATERIALS
     if not documents.MergeDocument(d,str(path),flags,None):
         raise RuntimeError('Cannot read USD: '+str(path))
     return d
 
-def assemble(path,scale):
-    src=load(path)
+def native_package(path):
+    root=Path(path).parent
+    if (root/'payloads'/'materials.usda').is_file():return False
+    return any((root/'payloads').glob('*_meshes.usdc')) or any(
+        re.fullmatch(r'[a-fA-F0-9]{64}',x.stem) for x in (root/'textures').glob('*.*'))
+
+def relink_native(src,path):
+    # USD import may leave paths relative to the source layer or as file URLs.
+    import maxon
+    root=Path(path).parent.resolve()
+    images={x.name.lower():x.resolve() for d in (root/'textures',root/'Textures')
+            for x in d.glob('*') if x.is_file() and x.resolve().is_relative_to(root)}
+    if not images:return
+    refs=[]
+    documents.GetAllAssetsNew(src,False,'',c4d.ASSETDATA_FLAG_0,refs)
+    jobs={}
+    for ref in refs:
+        owner=ref.get('owner')
+        node=ref.get('nodePath')
+        name=Path(unquote(str(ref.get('filename','')))).name.lower()
+        if owner and node and name in images:
+            jobs.setdefault(owner,[]).append((node,images[name]))
+    for owner,slots in jobs.items():
+        try:
+            space=maxon.Id('com.redshift3d.redshift4c4d.class.nodespace')
+            nm=owner.GetNodeMaterialReference()
+            if not nm.HasSpace(space):continue
+            graph=nm.GetGraph(space)
+            with graph.BeginTransaction() as tr:
+                for node,target in slots:
+                    shader=graph.GetNode(maxon.NodePath(str(node)))
+                    if not shader.IsValid():continue
+                    tex=shader.GetInputs().FindChild('com.redshift3d.redshift4c4d.nodes.core.texturesampler.tex0')
+                    if tex.IsValid():tex.FindChild('path').SetDefaultValue(maxon.Url(str(target)))
+                tr.Commit()
+        except Exception as exc:
+            print('SimReady: keeping original USD texture links',repr(exc))
+
+def collision_proxy(obj):
+    parent=obj.GetUp()
+    while parent:
+        if parent.GetName().lower()=='colliders':return True
+        parent=parent.GetUp()
+    return False
+
+def assemble(path,scale,native=None):
+    keep=native is not None and native_package(path)
+    src=load(path,True) if keep else load(path)
+    copies={}
+    if keep:
+        relink_native(src,path)
+        import maxon
+        rs=maxon.Id('com.redshift3d.redshift4c4d.class.nodespace')
     objects=list(walk(src.GetFirstObject()))
     poses={o.GetName():o.GetMg() for o in objects}
     meshes=[o for o in objects if o.CheckType(c4d.Opolygon)]
     if any(o.GetTag(c4d.Tuvw) and not o.GetName().lower().startswith('collider_') for o in meshes):
         meshes=[o for o in meshes if not (re.fullmatch(r'collider_\d+',o.GetName(),re.I) and not o.GetTag(c4d.Tuvw))]
+    visible=[o for o in meshes if not collision_proxy(o)]
+    if visible:meshes=visible
     pairs=[(o,o.GetMg()) for o in meshes]
     if not pairs:
         folder=Path(path).parent/'payloads'
@@ -85,11 +139,36 @@ def assemble(path,scale):
         while part.GetDown():part.GetDown().Remove()
         for tag in part.GetTags():
             if tag.CheckType(c4d.Ttexture):tag.Remove()
+        if keep:
+            for source_tag in o.GetTags():
+                if not source_tag.CheckType(c4d.Ttexture):continue
+                mat=source_tag.GetMaterial()
+                if not mat or not mat.GetNodeMaterialReference().HasSpace(rs):continue
+                if mat not in copies:
+                    clone=mat.GetClone()
+                    if clone.GetName().startswith('generated_'):
+                        clone.SetName(Path(path).stem+' '+str(len(copies)+1))
+                    copies[mat]=clone
+                    native.append(clone)
+                tag=source_tag.GetClone()
+                tag.SetMaterial(copies[mat])
+                part.InsertTag(tag,part.GetLastTag())
         part.InsertUnderLast(group)
         part.SetMl(m)
     group.SetRelScale(c4d.Vector(scale,scale,scale))
     return group
 
+
+MAP_KIND={'alb':'alb','albedo':'alb','basecolor':'alb','diffuse':'alb',
+          'nor':'nor','normal':'nor','normalmap':'nor','orm':'orm',
+          'roughness':'roughmap','roughmap':'roughmap',
+          'metallic':'metalmap','metalness':'metalmap','metalmap':'metalmap',
+          'bump':'height','height':'height'}
+
+def map_kind(stem):
+    stem=stem.lower()
+    if stem.endswith(('_base_color','_base-color')):return 'alb'
+    return MAP_KIND.get(stem.rsplit('_',1)[-1])
 
 def visual_data(path):
     root=Path(path).parent
@@ -106,7 +185,8 @@ def visual_data(path):
             if ':' in rel or rel.startswith(('/','\\')):continue
             f=(layers/rel).resolve()
             if f.is_relative_to(root.resolve()) and f.is_file():
-                maps[f.stem.split('_')[-1].lower()]=str(f)
+                kind=map_kind(f.stem)
+                if kind:maps[kind]=str(f)
         for k in ('opacity','roughness','metallic'):
             v=re.search(r'float inputs:'+k+r'\s*=\s*([0-9.]+)',body)
             if v:maps[k]=float(v[1])
@@ -161,10 +241,11 @@ def redshift(name,maps):
             else:port(st,'refl_roughness').SetDefaultValue(maps.get('roughness',.35))
             if 'metalmap' in maps:tex('metalmap').Connect(port(st,'metalness'))
             else:port(st,'metalness').SetDefaultValue(maps.get('metallic',0.))
-        if 'nor' in maps:
+        if 'nor' in maps or 'height' in maps:
+            kind='nor' if 'nor' in maps else 'height'
             bump=add('bumpmap')
-            port(bump,'inputtype').SetDefaultValue(1)
-            tex('nor').Connect(port(bump,'input'))
+            port(bump,'inputtype').SetDefaultValue(1 if kind=='nor' else 0)
+            tex(kind).Connect(port(bump,'input'))
             port(bump,'out',True).Connect(port(st,'bump_input'))
         if maps.get('transmission_weight',0)>0:
             port(st,'refr_weight').SetDefaultValue(min(1.,maps['transmission_weight']))
@@ -202,6 +283,13 @@ def split_parts(group):
                 if src.GetTag(c4d.Tuvw) and not piece.GetTag(c4d.Tuvw):raise ValueError('Missing UVs')
                 for t in piece.GetTags():
                     if t.CheckType(c4d.Tpolygonselection) or t.CheckType(c4d.Ttexture):t.Remove()
+                for original_tag in original.GetTags():
+                    if not original_tag.CheckType(c4d.Ttexture):continue
+                    if original_tag[c4d.TEXTURETAG_RESTRICTION] not in ('',name):continue
+                    cloned=original_tag.GetClone()
+                    cloned[c4d.TEXTURETAG_RESTRICTION]=''
+                    cloned.SetMaterial(original_tag.GetMaterial())
+                    piece.InsertTag(cloned,piece.GetLastTag())
                 piece.GetPolygonS().DeselectAll()
                 piece.GetPointS().DeselectAll()
                 piece.SetName(name)
@@ -222,13 +310,14 @@ def scan_maps(path,parts):
     if len(parts)!=1 or not parts[0].GetTag(c4d.Tuvw) or not folder.is_dir():return {},{}
     if not folder.resolve().is_relative_to(root.resolve()):return {},{}
     groups={}
-    keys={'albedo':'alb','basecolor':'alb','normal':'nor','roughness':'roughmap','metallic':'metalmap','orm':'orm'}
     for f in folder.iterdir():
         if f.suffix.lower() not in ('.png','.jpg','.jpeg','.tif','.tiff','.exr') or not f.is_file():continue
         if not f.resolve().is_relative_to(folder.resolve()):continue
         prefix,_,suffix=f.stem.lower().rpartition('_')
-        if prefix and suffix in keys:
-            groups.setdefault(prefix,{})[keys[suffix]]=str(f)
+        kind=map_kind(f.stem)
+        if f.stem.lower().endswith(('_base_color','_base-color')):prefix=f.stem.lower()[:-11]
+        if prefix and kind:
+            groups.setdefault(prefix,{})[kind]=str(f)
     choices=[k for k,v in groups.items() if 'alb' in v]
     primary=[k for k in choices if k.endswith(('_lod00','_lod0'))]
     if primary:choices=primary
@@ -254,11 +343,38 @@ def setup_materials(group,path,overrides):
             part.InsertTag(tag,part.GetLastTag())
     return list(made.values())
 
-def insert(doc,path,scale,materials=True,split=False):
-    group=assemble(path,scale)
-    overrides=split_parts(group) if split else {}
+def take_drop(doc,token):
+    marker=doc.SearchObject(token)
+    if marker is None or not marker.CheckType(c4d.Onull) or marker.GetDown():return None
+    slot=[marker.GetUp(),marker.GetPred()]
+    marker.Remove()
+    c4d.EventAdd()
+    return slot
+
+def validate_slot(doc,slot):
+    if slot is None:return
+    parent,pred=slot
+    for obj in slot:
+        if obj is not None and (not obj.IsAlive() or obj.GetDocument()!=doc):
+            raise ValueError('Drop target no longer exists')
+    if pred is not None and pred.GetUp()!=parent:
+        raise ValueError('Drop target moved')
+
+
+def place_group(doc,group,slot):
+    if slot is None:
+        doc.InsertObject(group)
+        return
+    validate_slot(doc,slot)
+    doc.InsertObject(group,slot[0],slot[1])
+    slot[1]=group
+
+def insert(doc,path,scale,materials=True,split=False,slot=None):
+    validate_slot(doc,slot)
     made=[]
-    if materials:
+    group=assemble(path,scale,made if materials else None)
+    overrides=split_parts(group) if split else {}
+    if materials and not made:
         try:made=setup_materials(group,path,overrides)
         except Exception as e:
             print('SimReady materials:',repr(e))
@@ -270,7 +386,7 @@ def insert(doc,path,scale,materials=True,split=False):
         for mat in made:
             doc.InsertMaterial(mat)
             doc.AddUndo(c4d.UNDOTYPE_NEWOBJ,mat)
-        doc.InsertObject(group)
+        place_group(doc,group,slot)
         doc.AddUndo(c4d.UNDOTYPE_NEWOBJ,group)
     finally:doc.EndUndo()
     c4d.EventAdd()
@@ -318,7 +434,7 @@ class LookupFailure(Exception):
     pass
 
 def request(url):
-    req=urllib.request.Request(url,headers={'User-Agent':'SimReady-C4D/0.12'})
+    req=urllib.request.Request(url,headers={'User-Agent':'SimReady-C4D/0.15'})
     for attempt in range(3):
         try:
             return urllib.request.urlopen(req,timeout=35,context=verified_context())
@@ -532,6 +648,47 @@ def remove_verified(folder,files):
         except OSError:pass
     receipt_path(folder).unlink(missing_ok=True)
 
+def empty_package_dirs(dest,files):
+    # Only accept empty directories corresponding to actual package paths.
+    allowed={parent for row in files for parent in Path(*row['path'].split('/')[1:]).parents}
+    stack=[dest]
+    found=[]
+    while stack:
+        path=stack.pop()
+        if (path.relative_to(dest) not in allowed or path.is_symlink() or
+                getattr(path.lstat(),'st_file_attributes',0) & 0x400 or
+                not path.is_dir() or path.resolve()!=path.absolute()):
+            raise ValueError('Incomplete package or other files found. Check the asset folder before retrying.')
+        found.append(path)
+        stack.extend(path.iterdir())
+    return list(reversed(found))
+
+def publish_package(stage,dest,files):
+    if not dest.exists() and not dest.is_symlink():
+        stage.rename(dest)
+        return
+    # Windows can keep empty texture directories open after rendering.
+    empty_package_dirs(dest,files)
+    created={}
+    try:
+        for src in stage.rglob('*'):
+            if not src.is_file():continue
+            out=dest/src.relative_to(stage)
+            safe_dir(dest,out.parent)
+            with src.open('rb') as reader,out.open('xb') as writer:
+                try:
+                    shutil.copyfileobj(reader,writer,1024*1024)
+                finally:
+                    writer.close()
+                    created[out]=signature(out)
+    except Exception:
+        for out,stamp in created.items():
+            try:
+                if out.resolve()==out and signature(out)==stamp:out.unlink()
+            except OSError:pass
+        raise
+    shutil.rmtree(stage,ignore_errors=True)
+
 def fetch(n,folder,report,cancel,preview=False,progress=None):
     repo,slug,rev=info(n)
     report('Reading package · '+slug)
@@ -547,7 +704,7 @@ def fetch(n,folder,report,cancel,preview=False,progress=None):
     main=Path(*root.split('/')[1:])
     if dest.exists():
         if (dest/main).is_file():return str(dest/main)
-        raise ValueError('Folder already exists. Select a different library folder.')
+        empty_package_dirs(dest,files)
     stage=Path(tempfile.mkdtemp(dir=folder,prefix='.asset-'))
     try:
         known={}
@@ -583,8 +740,8 @@ def fetch(n,folder,report,cancel,preview=False,progress=None):
         if cancel.is_set():raise InterruptedError('Canceled')
         if not preview:
             stamps={f.relative_to(stage).as_posix():signature(f) for f in stage.rglob('*') if f.is_file()}
-        stage.rename(dest)
-        if not preview:remember_package(dest,stamps)
+        publish_package(stage,dest,files)
+        if not preview:remember_package(dest,{key:signature(dest/key) for key in stamps})
         return str(dest/main)
     except Exception:
         shutil.rmtree(stage,ignore_errors=True)
@@ -647,6 +804,74 @@ class SearchLabel(Area):
             a=i*math.pi/6
             b=(i+1)*math.pi/6
             self.DrawLine(w-17+round(5*math.cos(a)),9+round(5*math.sin(a)),w-17+round(5*math.cos(b)),9+round(5*math.sin(b)))
+
+class ThumbSlider(Area):
+    def __init__(self,panel):
+        super().__init__()
+        self.panel=panel
+    def GetMinSize(self):return (152,24)
+    def paint(self,w,h):
+        y=h//2
+        lo,hi=10,w-10
+        if hi<=lo:return
+        x=lo+round((hi-lo)*(self.panel.tile-MIN_TILE)/(MAX_TILE-MIN_TILE))
+        accent=V(.505,.536,.854)
+        for a,b,color in [(lo,hi,V(.105)),(lo,x,accent)]:
+            if b>a:
+                self.box(a,y-2,b-a,5,color)
+                for end in (a,b):self.DrawEllipseFill([end,y],[2.5,2.5])
+        self.DrawSetPen(accent)
+        self.DrawEllipseFill([x,y],[6.5,6.5])
+    def set_size(self,value):
+        p=self.panel
+        value=max(MIN_TILE,min(MAX_TILE,round(value)))
+        if p.tile==value:return
+        p.tile=value
+        p.resize=True
+        p.save_tile_at=time.monotonic()+.4
+        self.Redraw()
+    def at(self,x):
+        self.set_size(MIN_TILE+(MAX_TILE-MIN_TILE)*(x-10)/max(1,self.GetWidth()-20))
+    dragging=False
+    def finish_drag(self):
+        if self.dragging:
+            self.dragging=False
+            self.panel.SetTimer(100)
+            self.panel.save_tile_at=time.monotonic()+.3
+    def poll(self):
+        if not self.dragging:return
+        state=c4d.BaseContainer()
+        if not self.GetInputState(c4d.BFM_INPUT_MOUSE,c4d.BFM_INPUT_MOUSELEFT,state):
+            self.finish_drag()
+            return
+        self.update_drag(coords(self,state)[0],bool(state[c4d.BFM_INPUT_VALUE]))
+    def update_drag(self,x,pressed):
+        if not self.dragging:return
+        self.at(x-self.grab)
+        if not pressed:self.finish_drag()
+    def InputEvent(self,msg):
+        if (msg[c4d.BFM_INPUT_DEVICE]!=c4d.BFM_INPUT_MOUSE or
+            msg[c4d.BFM_INPUT_CHANNEL]!=c4d.BFM_INPUT_MOUSELEFT):return False
+        x,_=coords(self,msg)
+        if not msg[c4d.BFM_INPUT_VALUE]:
+            self.update_drag(x,False)
+            return True
+        if msg[c4d.BFM_INPUT_DOUBLECLICK]:
+            self.finish_drag()
+            self.set_size(DEFAULT_TILE)
+            return True
+        center=10+(self.GetWidth()-20)*(self.panel.tile-MIN_TILE)/(MAX_TILE-MIN_TILE)
+        self.grab=x-center if abs(x-center)<=7 else 0
+        self.dragging=True
+        self.panel.SetTimer(20)
+        self.update_drag(x,True)
+        return True
+    def Message(self,msg,result):
+        if msg.GetId()==c4d.BFM_GETCURSORINFO:
+            result.SetString(c4d.RESULT_BUBBLEHELP,'Thumbnail size - double-click to reset')
+            result.SetInt32(c4d.RESULT_CURSOR,c4d.MOUSE_NORMAL)
+            return True
+        return super().Message(msg,result)
 
 class Grid(Area):
     def __init__(self,p):
@@ -728,20 +953,23 @@ class Grid(Area):
         self.bar(w-6,h,math.ceil(len(p.matches)/p.cols),p.rows,p.start//p.cols)
         for i,n in enumerate(p.page):
             x,y,cw,ch=self.rect(i)
-            size=max(1,min(cw-12,ch-28))
+            size=max(1,min(p.tile-12,cw-12,ch-28))
+            image_top=y+5+(ch-28-size)//2
             bmp=p.bitmaps.get(n)
             if bmp:
-                self.DrawBitmap(bmp,x+(cw-size)//2,y+5,size,size,0,0,bmp.GetBw(),bmp.GetBh(),c4d.BMP_NORMALSCALED|c4d.BMP_ALLOWALPHA)
+                # BMP_ALLOWALPHA composites against the current pen.
+                self.DrawSetPen(BG)
+                self.DrawBitmap(bmp,x+(cw-size)//2,image_top,size,size,0,0,bmp.GetBw(),bmp.GetBh(),c4d.BMP_NORMALSCALED|c4d.BMP_ALLOWALPHA)
             else:self.text('Retry' if n in p.failed else 'Loading…',x+5,y+ch//2,cw-10,V(.58),BG,True)
             job=p.active_job(n)
             if job:
                 self.box(x+5,y+ch-26,cw-10,3,DARK)
                 self.box(x+5,y+ch-26,max(2,int((cw-10)*job.fraction)),3,BLUE)
             chosen=n in p.marked if p.marked else n==p.selected
-            self.text(label(n),x+6,y+ch-21,cw-12,BLUE if chosen else TXT,BG,True)
+            self.text(label(n),x+6,image_top+size+2,cw-12,BLUE if chosen else TXT,BG,True)
             if n==self.hover:
-                for j in range(4):
-                    self.icon(x+(cw-96)//2+j*24,y+4,j,n,j==self.hot)
+                for j in range(len(TOOLS)):
+                    self.icon(x+(cw-24*len(TOOLS))//2+j*24,y+4,j,n,j==self.hot)
             elif n in p.stars:self.icon(x+4,y+4,0,n,False)
             if chosen:
                 self.frame=(x+1,y+1,cw-2,ch-2)
@@ -802,13 +1030,17 @@ class Grid(Area):
                 if w-109<=x<w-15:p.disk_action(j)
                 elif w-192<=x<w-120 and not j.active() and j.folder.is_dir():show_folder(j.folder)
         return True
+    def on_title(self,i,y):
+        _,b,w,h=self.rect(i)
+        size=max(1,min(self.panel.tile-12,w-12,h-28))
+        return b+5+(h-28-size)//2+size<=y<b+h
     def hit(self,x,y):
         if x<self.left()+4 or x>=self.GetWidth()-9 or y<0 or y>=self.GetHeight():return None,-1
         for i,n in enumerate(self.panel.page):
             a,b,w,h=self.rect(i)
             if a<=x<a+w and b<=y<b+h:
-                j=int((x-a-(w-96)//2)//24)
-                return n,j if 0<=j<4 and b+4<=y<b+27 else -1
+                j=int((x-a-(w-24*len(TOOLS))//2)//24)
+                return n,j if 0<=j<len(TOOLS) and b+4<=y<b+27 else -1
         return None,-1
     def track(self,x,y):
         n,j=self.hit(x,y)
@@ -823,11 +1055,36 @@ class Grid(Area):
                 result.SetInt32(c4d.RESULT_CURSOR,getattr(c4d,'MOUSE_HSIZE',c4d.MOUSE_NORMAL))
                 result.SetString(c4d.RESULT_BUBBLEHELP,'Drag to resize categories')
                 return True
+            if self.hover in self.panel.page and self.on_title(self.panel.page.index(self.hover),y):
+                result.SetString(c4d.RESULT_BUBBLEHELP,'Drag name to Objects / Drag image to viewport')
+                result.SetInt32(c4d.RESULT_CURSOR,c4d.MOUSE_NORMAL)
+                return True
             if self.hot>=0:
-                result.SetString(c4d.RESULT_BUBBLEHELP,'Cancel' if self.hot==2 and self.panel.active_job(self.hover) else TOOLS[self.hot][1])
+                result.SetString(c4d.RESULT_BUBBLEHELP,'Cancel' if TOOLS[self.hot][0]==113 and self.panel.active_job(self.hover) else TOOLS[self.hot][1])
                 result.SetInt32(c4d.RESULT_CURSOR,c4d.MOUSE_NORMAL)
                 return True
         return super().Message(msg,result)
+    def drag_objects(self,msg,n):
+        p=self.panel
+        if p.busy:return
+        import uuid
+        doc=documents.GetActiveDocument()
+        source=documents.BaseDocument()
+        token='SimReady_'+uuid.uuid4().hex
+        marker=c4d.BaseObject(c4d.Onull)
+        marker.SetName(token)
+        source.InsertObject(marker)
+        # The Object Manager copies the temporary null at the exact drop position.
+        # A canceled drag or an unrelated destination must never start a download.
+        try:
+            self.HandleMouseDrag(msg,c4d.DRAGTYPE_ATOMARRAY,[marker],0)
+        except (TypeError,RuntimeError) as ex:
+            p.SetString(121,'Objects drag unavailable: '+str(ex))
+            return
+        slot=take_drop(doc,token)
+        if slot is None or doc!=documents.GetActiveDocument():return
+        names=[item for item in p.matches if item in p.marked] if n in p.marked else [n]
+        p.enqueue(114,names,slot=slot)
     def drag_asset(self,msg,n,x,y):
         p=self.panel
         doc=documents.GetActiveDocument()
@@ -940,6 +1197,7 @@ class Grid(Area):
                     p.anchor=p.selected=n
                     self.Redraw()
                     if msg[c4d.BFM_INPUT_DOUBLECLICK]:p.open_view()
+                    elif self.on_title(i,y):self.drag_objects(msg,n)
                     else:
                         self.last_drag=None
                         self.drag_asset(msg,n,x,y)
@@ -951,11 +1209,8 @@ class Grid(Area):
 
 TOOLS=[
 (109,'Favorite',[(8,0,10,5,16,6,12,10,13,16,8,13,3,16,4,10,0,6,6,5,8,0)]),
-(112,'Load 3D preview (USD layers)',[(1,4,8,0,15,4,15,12,8,16,1,12,1,4,8,8,15,4),(8,8,8,16)]),
 (113,'Download',[(8,0,8,11),(3,6,8,11,13,6),(1,11,1,16,15,16,15,11)]),
-(114,'Import into scene',[(0,8,11,8),(6,3,11,8,6,13),(10,0,16,0,16,16,10,16)]),
-(111,'Library folder',[(0,3,5,3,7,5,16,5,16,15,0,15,0,3),(0,7,16,7)]),
-(115,'Local ZIP / USD',[(2,0,10,0,14,4,14,16,2,16,2,0),(5,9,11,9),(8,6,8,12)])]
+(114,'Import into scene',[(0,8,11,8),(6,3,11,8,6,13),(10,0,16,0,16,16,10,16)])]
 class Tabs(Area):
     def __init__(self,items,callback,active=0):
         super().__init__()
@@ -1236,6 +1491,8 @@ class View(Area):
         if not self.pts:
             if self.bmp:
                 size=int(min(w,h)*self.zoom)
+                # BMP_ALLOWALPHA composites against the current pen.
+                self.DrawSetPen(BG)
                 self.DrawBitmap(self.bmp,int((w-size)/2+self.panx),int((h-size)/2+self.pany),size,size,0,0,self.bmp.GetBw(),self.bmp.GetBh(),c4d.BMP_NORMALSCALED|c4d.BMP_ALLOWALPHA)
             else:self.text('Preview unavailable',10,h//2,w-20,TXT,BG,True)
             return
@@ -1413,6 +1670,18 @@ class Transfer:
         finally:
             if stage.exists():shutil.rmtree(stage,ignore_errors=True)
 
+MIN_TILE, DEFAULT_TILE, MAX_TILE = 88, 122, 280
+
+def grid_layout(width,height,tile,count,first,focus=None):
+    cols=max(1,width//tile)
+    rows=max(1,height//(tile+16))
+    last=max(0,(count+cols-1)//cols-rows)
+    top=min(last,max(0,first//cols))
+    if focus is not None and 0<=focus<count:
+        row=focus//cols
+        top=max(row-rows+1,min(top,row))
+    return cols,rows,top*cols
+
 class Panel(gui.GeDialog):
     def __init__(self):
         super().__init__()
@@ -1421,7 +1690,10 @@ class Panel(gui.GeDialog):
         self.cats=CATS
         self.sources=Tabs([('All Models',82),('NVIDIA',68),('SimReady Central',127),('Partners',75),('Favorites',78),('Local Models',98),('Downloads',93)],self.select_source)
         self.grid=Grid(self)
+        self.slider=ThumbSlider(self)
         self.sidebar=196
+        self.tile=DEFAULT_TILE
+        self.save_tile_at=None
         self.startup=STARTUP_ON.exists()
         self.split=True
         self.materials=True
@@ -1461,17 +1733,18 @@ class Panel(gui.GeDialog):
             self.ready=prefs['ready']
             self.cm=bool(prefs.get('cm',True))
             self.project=bool(prefs.get('project',True))
+            self.tile=max(MIN_TILE,min(MAX_TILE,int(prefs.get('tile',DEFAULT_TILE))))
         except Exception: pass
     def persist(self):
         DATA.mkdir(exist_ok=True,parents=True)
-        (DATA/'prefs.json').write_text(json.dumps(dict(stars=list(self.stars),folder=self.folder,ready=self.ready,cm=self.cm,project=self.project,sidebar=self.sidebar,split=self.split,materials=self.materials)),encoding='utf8')
+        (DATA/'prefs.json').write_text(json.dumps(dict(stars=list(self.stars),folder=self.folder,ready=self.ready,cm=self.cm,project=self.project,sidebar=self.sidebar,tile=self.tile,split=self.split,materials=self.materials)),encoding='utf8')
     def CreateLayout(self):
-        self.SetTitle('SimReady · Models · 0.12')
+        self.SetTitle('SimReady · Models · 0.15')
         w=c4d.BFH_SCALEFIT
         self.AddUserArea(102,w,inith=26)
         self.AttachUserArea(self.sources,102)
         self.MenuFlushAll()
-        for title,items in [('☰',[(114,'Import selected'),(113,'Download / Cancel'),(115,'Local ZIP / USD'),(109,'Toggle favorite')]),('Previews',[(122,'Image'),(112,'Load 3D'),(104,'Retry thumbnails')]),('Sources',[(130+i,k) for i,(k,_) in enumerate(self.sources.items)]),('Settings',[(116,'Project / model'),(111,'Choose library folder…'),(110,'Convert m to cm'),(117,'Redshift materials'),(118,'Split by Material'),(119,'Open on startup'),(140,'Cache size…'),(141,'Open cache folder'),(142,'Clear preview cache…')])]:
+        for title,items in [('☰',[(114,'Import selected'),(113,'Download / Cancel'),(115,'Local ZIP / USD'),(109,'Toggle favorite')]),('Previews',[(122,'Image'),(112,'Load 3D'),(104,'Retry thumbnails')]),('Settings',[(116,'Project / model'),(111,'Choose library folder…'),(110,'Convert m to cm'),(117,'Redshift materials'),(118,'Split by Material'),(119,'Open on startup'),(140,'Cache size…'),(141,'Open cache folder'),(142,'Clear preview cache…')])]:
             self.MenuSubBegin(title)
             for key,name in items:self.MenuAddString(key,name)
             self.MenuSubEnd()
@@ -1483,9 +1756,11 @@ class Panel(gui.GeDialog):
         self.GroupEnd()
         self.AddUserArea(105,w|c4d.BFV_SCALEFIT)
         self.AttachUserArea(self.grid,105)
-        self.GroupBegin(211,w,2,1)
+        self.GroupBegin(211,w,3,1)
         self.AddStaticText(107,c4d.BFH_LEFT,initw=128,name='Models')
         self.AddStaticText(121,w,name='')
+        self.AddUserArea(212,c4d.BFH_RIGHT,inith=24)
+        self.AttachUserArea(self.slider,212)
         self.GroupEnd()
         return True
     def active_job(self,n):
@@ -1506,7 +1781,7 @@ class Panel(gui.GeDialog):
     def rows_list(self):
         query=self.GetString(101).casefold().split()
         return sorted((j for j in self.jobs.values() if all(t in (j.n+' '+label(j.n)).casefold() for t in query)),key=lambda j:not j.active())
-    def enqueue(self,mode,names,target=None):
+    def enqueue(self,mode,names,target=None,slot=None):
         if not names:return
         doc=documents.GetActiveDocument()
         if target is None:
@@ -1518,10 +1793,13 @@ class Panel(gui.GeDialog):
             if n not in NAMESET:continue
             j=self.jobs.get(target/n)
             if j and j.active():
-                if mode==114 and j.state!='Canceling' and j.doc==doc:j.importing=True
+                if mode==114 and j.state!='Canceling' and j.doc==doc:
+                    j.importing=True
+                    if slot is not None:j.slot=slot
                 continue
             if self.deleting and self.deleting[0].n==n:continue
             j=Transfer(n,target,'Queued')
+            j.slot=slot
             j.split=self.split
             j.doc,j.start_dir,j.scale,j.materials=doc,doc.GetDocumentPath(),100 if self.cm else 1,self.materials
             j.importing=mode==114
@@ -1603,7 +1881,7 @@ class Panel(gui.GeDialog):
                 try:
                     if doc!=j.doc or doc.GetDocumentPath()!=j.start_dir:j.detail='Scene changed · import skipped'
                     else:
-                        _,count=insert(doc,j.path,j.scale,j.materials,j.split)
+                        _,count=insert(doc,j.path,j.scale,j.materials,j.split,getattr(j,'slot',None))
                         j.state='Imported'
                         j.detail='%d RS materials'%count if count else 'Geometry only'
                 except Exception as ex:j.detail='Import failed · '+str(ex)
@@ -1622,12 +1900,17 @@ class Panel(gui.GeDialog):
     def InitValues(self):
         self.cat=0
         self.sources.active=0
+        self.HideElement(212,False)
+        self.LayoutChanged(211)
         self.units()
         self.SetTimer(100)
         self.filter()
         return True
     def select_source(self,i):
+        self.slider.finish_drag()
         self.sources.active=i
+        self.HideElement(212,i==6)
+        self.LayoutChanged(211)
         self.offset=0
         if i==6:
             self.SetString(101,'')
@@ -1680,7 +1963,7 @@ class Panel(gui.GeDialog):
 
         if not self.busy:self.SetString(121,('%d selected'%len(self.marked)) if len(self.marked)>1 else '')
     def units(self):
-        for k,on in [(116,self.project),(110,self.cm),(117,self.materials),(118,self.split),(119,self.startup)]+[(130+i,self.sources.active==i) for i in range(7)]:
+        for k,on in [(116,self.project),(110,self.cm),(117,self.materials),(118,self.split),(119,self.startup)]:
             self.MenuInitString(k,True,on)
     def project_dir(self,doc):
         base=doc.GetDocumentPath()
@@ -1701,7 +1984,7 @@ class Panel(gui.GeDialog):
         if preview:roots.append(cache_dir(documents.GetActiveDocument())/'geometry'/n)
         for folder in roots:
             candidates=[{'path':f.relative_to(folder).as_posix()}
-                        for d in (folder,folder/'simready_usd')
+                        for d in (folder,folder/'simready_usd',folder/'usd')
                         for f in d.glob('*.usd*') if f.is_file() and
                         f.suffix.lower() in ('.usd','.usda','.usdc','.usdz')]
             if candidates:return str(folder/rootfile(candidates))
@@ -1748,6 +2031,7 @@ class Panel(gui.GeDialog):
         self.labels()
         self.grid.Redraw()
     def Timer(self,msg):
+        self.slider.poll()
         self.tick_downloads()
         root=cache_dir(documents.GetActiveDocument())
         if root!=self.cache:
@@ -1763,10 +2047,18 @@ class Panel(gui.GeDialog):
                 area.track(*coords(area,state))
         if self.resize:
             self.resize=False
-            self.cols=max(2,(self.grid.GetWidth()-self.grid.left()-12)//122)
-            self.rows=max(1,(self.grid.GetHeight()+40)//137)
-            self.start=self.start//self.cols*self.cols
-            self.showpage()
+            focus=None
+            if self.selected in self.page:
+                focus=self.start+self.page.index(self.selected)
+            layout=grid_layout(self.grid.GetWidth()-self.grid.left()-15,
+                               self.grid.GetHeight(),self.tile,len(self.matches),self.start,focus)
+            if layout!=(self.cols,self.rows,self.start):
+                self.cols,self.rows,self.start=layout
+                self.grid.hover,self.grid.hot=None,-1
+                self.showpage()
+            else:self.grid.Redraw()
+        if not self.slider.dragging and self.save_tile_at is not None and time.monotonic()>=self.save_tile_at:
+            self.save_size()
         while not self.events.empty():
             kind,n,v=self.events.get_nowait()
             if kind in ('thumb','failed'):
@@ -1933,7 +2225,6 @@ class Panel(gui.GeDialog):
     def Command(self,id,msg):
         if id in (140,141,142):self.cache_command(id)
         elif id==101:self.filter()
-        elif 130<=id<137:self.select_source(id-130)
         elif id==122:self.open_view()
         elif id==119:
             try:
@@ -1952,7 +2243,6 @@ class Panel(gui.GeDialog):
             self.units()
             self.persist()
         elif id==104:self.failed.clear();self.showpage()
-        elif id in (106,108):self.flip((id-107)*self.rows)
         elif id==109 and self.selected:
             self.stars.symmetric_difference_update([self.selected])
             self.persist()
@@ -1974,7 +2264,13 @@ class Panel(gui.GeDialog):
                 self.persist()
         elif id in (112,113,114,115):self.action(id)
         return True
+    def save_size(self):
+        self.save_tile_at=None
+        try:self.persist()
+        except OSError as exc:self.SetString(121,'Cannot save size: '+str(exc))
     def DestroyWindow(self):
+        self.slider.finish_drag()
+        if self.save_tile_at is not None:self.save_size()
         if self.popup.IsOpen():self.popup.Close()
         self.SetTimer(0)
         for j in self.jobs.values():
