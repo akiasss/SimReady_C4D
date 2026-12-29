@@ -1,0 +1,4 @@
+*.pem -text
+*.png binary
+*.pyp text eol=lf
+*.json text eol=lf
